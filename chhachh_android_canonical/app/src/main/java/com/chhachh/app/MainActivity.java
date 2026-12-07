@@ -4,7 +4,6 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.PendingIntent;
 import android.app.NotificationManager;
-import com.google.android.gms.ads.MobileAds;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import android.app.AlertDialog;
@@ -108,7 +107,6 @@ public final class MainActivity extends Activity {
     private final NativeShare nativeShare = new NativeShare();
     private final java.util.Map<String, ComponentName> nativeShareApps = new ConcurrentHashMap<>();
     private final NativePush nativePush = new NativePush();
-    private final NativeAds nativeAds = new NativeAds();
     private final NativeNotifications nativeNotifications = new NativeNotifications();
     private ChhachhAdManager adManager;
     private volatile boolean firebaseConfigLoading = false;
@@ -153,19 +151,6 @@ public final class MainActivity extends Activity {
     // The JavaScript interface is callable only with the current trusted
     // navigation token. The returned FCM token belongs to the signed-in user
     // only after the web page posts it to the authenticated backend.
-    public final class NativeAds {
-        @JavascriptInterface public void show(String token, String placement) {
-            if (!bridgeAllowed(token)
-                    || web == null || web.getUrl() == null ||
-                    !isTrusted(Uri.parse(web.getUrl()))) return;
-            final String target = placement == null ? "none" : placement;
-            runOnUiThread(() -> {
-                if (adManager != null && !isFinishing() && !isDestroyed())
-                    adManager.show(target);
-            });
-        }
-    }
-
     public final class NativeNotifications {
         @JavascriptInterface public boolean getAlarmEnabled(String token) {
             if (!bridgeAllowed(token)) return true;
@@ -281,12 +266,6 @@ public final class MainActivity extends Activity {
         // Native Firebase initializes from the owner's saved client configuration,
         // fetched from Chhachh after install. Server credentials are NEVER in this app.
         if (ChhachhApplication.ready(this)) fetchNativeFcmToken();
-        // Initialize the configured Google Mobile Ads SDK, but never request
-        // an ad unless the admin enables an approved ad placement.
-        new Thread(() -> {
-            try { MobileAds.initialize(getApplicationContext(), status -> {}); }
-            catch (Exception ignored) { }
-        }, "chhachh-ads-init").start();
         getWindow().setStatusBarColor(Color.WHITE);
         getWindow().setNavigationBarColor(Color.WHITE);
         getWindow().getDecorView().setSystemUiVisibility(
@@ -353,7 +332,7 @@ public final class MainActivity extends Activity {
                 navigationFailed = false;
                 pendingChooserNonce = "";
                 if (url != null && isTrusted(Uri.parse(url))) lastTrustedUrl = url;
-                if (adManager != null) adManager.show("none");
+                if (adManager != null) adManager.reset();
                 nativeDownloadToken = UUID.randomUUID().toString();
                 nativeShareApps.clear();
                 ++navigationToken;
@@ -370,6 +349,7 @@ public final class MainActivity extends Activity {
                         + "window.dispatchEvent(new Event('chhachh:native-fcm-token'));})()", result -> {
                     if (view != web || !bridgeAllowed(token)) return;
                     requestNotificationPermissionOnce();
+                    if (!notificationPromptInFlight && adManager != null) adManager.pageReady();
                     refreshFirebaseClientConfig();
                     fetchNativeFcmToken();
                 });
@@ -436,7 +416,7 @@ public final class MainActivity extends Activity {
         web.addJavascriptInterface(nativeDownloads, "ChhachhNativeDownloads");
         web.addJavascriptInterface(nativeShare, "ChhachhNativeShare");
         web.addJavascriptInterface(nativePush, "ChhachhNativePush");
-        web.addJavascriptInterface(nativeAds, "ChhachhNativeAds");
+        adManager.installBridge();
         web.addJavascriptInterface(nativeNotifications, "ChhachhNativeNotifications");
         web.setDownloadListener((url, ua, disposition, mime, len) -> download(url, ua, disposition, mime));
         Uri launch = getIntent() == null ? null : getIntent().getData();
@@ -707,6 +687,7 @@ public final class MainActivity extends Activity {
         if (request == REQUEST_NOTIFICATION_PERMISSION) {
             notificationPromptInFlight = false;
             signalNativeFcmToken();
+            if (trustedDocument && adManager != null) adManager.pageReady();
             return;
         }
         if (request == REQUEST_GEOLOCATION_PERMISSION) {
@@ -1172,6 +1153,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         foreground = false;
+        if (adManager != null) adManager.pause();
         if (web != null) web.onPause();
         super.onPause();
     }
@@ -1185,7 +1167,11 @@ public final class MainActivity extends Activity {
         }
         foreground = true;
         requestNotificationPermissionOnce();
-        if (trustedDocument) signalNativeFcmToken();
+        if (trustedDocument) {
+            signalNativeFcmToken();
+            if (!notificationPromptInFlight && adManager != null) adManager.pageReady();
+        }
+        if (adManager != null) adManager.resume();
         if (ChhachhApplication.ready(this)) fetchNativeFcmToken();
     }
     @Override protected void onDestroy() {
@@ -1203,7 +1189,7 @@ public final class MainActivity extends Activity {
         pendingChooserParams = null;
         if (web != null) {
             if (adManager != null) {
-                adManager.detachWeb(web);
+                adManager.destroy();
                 adManager = null;
             } else root.removeView(web);
             web.destroy();
