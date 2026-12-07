@@ -1,15 +1,15 @@
-name: Chhachh 1.5.4 production candidate QA
+name: Chhachh 1.5.5 production candidate QA
 on:
   workflow_dispatch:
   push:
-    branches: ['release/chhachh-play-v154-qa']
+    branches: ['release/chhachh-play-v155-qa']
     paths:
       - 'chhachh_android_canonical/**'
-      - '.github/workflows/chhachh-play-v154-qa.yml'
+      - '.github/workflows/chhachh-play-v155-qa.yml'
 permissions:
   contents: read
 concurrency:
-  group: chhachh-play-v154
+  group: chhachh-play-v155
   cancel-in-progress: true
 jobs:
   build:
@@ -40,8 +40,8 @@ jobs:
           cp -a chhachh_android_canonical/app/. android-release/app/
           cd android-release
           test "$(find app/src/main -name MainActivity.java | wc -l)" -eq 1
-          grep -q 'versionCode 16' app/build.gradle
-          grep -q "versionName '1.5.4'" app/build.gradle
+          grep -q 'versionCode 17' app/build.gradle
+          grep -q "versionName '1.5.5'" app/build.gradle
           grep -q "applicationId 'com.chhachh.app'" app/build.gradle
           grep -q 'targetSdk 36' app/build.gradle
           grep -q 'POST_NOTIFICATIONS' app/src/main/AndroidManifest.xml
@@ -81,11 +81,11 @@ jobs:
           test -s "$apk"
           test -s "$aab"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > proof/apk-badging.txt
-          grep -q "name='com.chhachh.app' versionCode='16' versionName='1.5.4'" proof/apk-badging.txt
+          grep -q "name='com.chhachh.app' versionCode='17' versionName='1.5.5'" proof/apk-badging.txt
           grep -q "targetSdkVersion:'36'" proof/apk-badging.txt
           unzip -t "$aab" > proof/aab-zip-validation.txt
           unzip -Z1 "$aab" | grep -Fx 'base/manifest/AndroidManifest.xml'
-          cp "$aab" proof/Chhachh_v1.5.4_v16_UNSIGNED.aab
+          cp "$aab" proof/Chhachh_v1.5.5_v17_UNSIGNED.aab
           sha256sum "$apk" "$aab" > proof/build-sha256.txt
       - name: Android lint
         working-directory: android-release
@@ -110,8 +110,8 @@ jobs:
           expected='67:D9:77:E7:CB:B4:0A:A4:CE:91:66:89:7D:D8:36:1E:6A:BB:E8:6D:01:55:7D:AB:D8:22:AE:52:AF:FE:FE:C9'
           actual=$(keytool -list -v -keystore "$tmp/upload.jks" -storepass:env STORE_PASS -alias "$KEY_ALIAS" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
           test "$actual" = "$expected"
-          signed=proof/Chhachh_v1.5.4_v16_SIGNED_QA.aab
-          jarsigner -keystore "$tmp/upload.jks" -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar "$signed" proof/Chhachh_v1.5.4_v16_UNSIGNED.aab "$KEY_ALIAS"
+          signed=proof/Chhachh_v1.5.5_v17_SIGNED_QA.aab
+          jarsigner -keystore "$tmp/upload.jks" -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar "$signed" proof/Chhachh_v1.5.5_v17_UNSIGNED.aab "$KEY_ALIAS"
           jarsigner -verify "$signed" > proof/signing-status.txt
           actual=$(keytool -printcert -jarfile "$signed" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
           test "$actual" = "$expected"
@@ -121,14 +121,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chhachh-v154-build-evidence
+          name: chhachh-v155-build-evidence
           path: |
             proof/
             android-release/app/build/reports/lint-results-release.*
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
-          name: chhachh-v154-debug-apk
+          name: chhachh-v155-debug-apk
           path: android-release/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
   android-smoke:
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: chhachh-v154-debug-apk
+          name: chhachh-v155-debug-apk
           path: apks
       - name: Verify KVM is available
         run: |
@@ -165,6 +165,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: chhachh-v154-runtime-api-${{ matrix.api }}
+          name: chhachh-v155-runtime-api-${{ matrix.api }}
           path: runtime-proof/
           if-no-files-found: warn
