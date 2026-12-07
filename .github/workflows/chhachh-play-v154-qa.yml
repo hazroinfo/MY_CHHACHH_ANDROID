@@ -35,7 +35,8 @@ jobs:
             'app/src/main/java/com/chhachh/app/ChhachhFirebaseMessagingService.java' \
             'app/build.gradle' 'app/src/main/AndroidManifest.xml' \
             'app/src/main/res/drawable-nodpi/chhachh_launcher_exact.png' \
-            'app/src/main/res/drawable/chhachh_notification.xml'
+            'app/src/main/res/drawable/chhachh_notification.xml' \
+            'app/src/main/res/values/styles.xml'
           cp -a chhachh_android_canonical/app/. android-release/app/
           cd android-release
           test "$(find app/src/main -name MainActivity.java | wc -l)" -eq 1
