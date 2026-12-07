@@ -83,18 +83,6 @@ import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends Activity {
     private static final String HOME = "https://chhachh.com/";
-    private static final String BUILD_ENDPOINT = "https://chhachh.com/__build";
-    private final Handler releaseHandler = new Handler(Looper.getMainLooper());
-    private boolean releaseRunning = false, releaseForeground = false;
-    private long lastReleaseCheck = 0L;
-    private String releaseReloaded = "";
-    private final Runnable releaseTimer = new Runnable() {
-        @Override public void run() {
-            if (!releaseForeground || web == null) return;
-            checkCloudflareRelease();
-            releaseHandler.postDelayed(this, 90000L);
-        }
-    };
     private static final int REQUEST_FILES = 401;
     private static final int REQUEST_MEDIA_PERMISSION = 402;
     private static final int REQUEST_LEGACY_STORAGE = 403;
@@ -130,6 +118,12 @@ public final class MainActivity extends Activity {
     // The exported activity cannot accept an arbitrary app-supplied repost intent.
     private String pendingChooserNonce = "";
     private boolean returningFromLocationSettings = false;
+    private volatile boolean trustedDocument = false;
+    private boolean navigationFailed = false, notificationPromptInFlight = false, foreground = false;
+    private String lastTrustedUrl = HOME;
+    private boolean bridgeAllowed(String token) {
+        return trustedDocument && token != null && token.equals(nativeDownloadToken);
+    }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -161,7 +155,7 @@ public final class MainActivity extends Activity {
     // only after the web page posts it to the authenticated backend.
     public final class NativeAds {
         @JavascriptInterface public void show(String token, String placement) {
-            if (token == null || !token.equals(nativeDownloadToken)
+            if (!bridgeAllowed(token)
                     || web == null || web.getUrl() == null ||
                     !isTrusted(Uri.parse(web.getUrl()))) return;
             final String target = placement == null ? "none" : placement;
@@ -174,16 +168,12 @@ public final class MainActivity extends Activity {
 
     public final class NativeNotifications {
         @JavascriptInterface public boolean getAlarmEnabled(String token) {
-            if (token == null || !token.equals(nativeDownloadToken) ||
-                    web == null || web.getUrl() == null ||
-                    !isTrusted(Uri.parse(web.getUrl()))) return true;
+            if (!bridgeAllowed(token)) return true;
             return getSharedPreferences("chhachh_notifications", MODE_PRIVATE)
                     .getBoolean("live_announcement_alarm", true);
         }
         @JavascriptInterface public boolean setAlarmEnabled(String token, boolean enabled) {
-            if (token == null || !token.equals(nativeDownloadToken) ||
-                    web == null || web.getUrl() == null ||
-                    !isTrusted(Uri.parse(web.getUrl()))) return false;
+            if (!bridgeAllowed(token)) return false;
             return getSharedPreferences("chhachh_notifications", MODE_PRIVATE).edit()
                     .putBoolean("live_announcement_alarm", enabled).commit();
         }
@@ -191,9 +181,7 @@ public final class MainActivity extends Activity {
 
     public final class NativePush {
         @JavascriptInterface public String getToken(String token) {
-            if (token == null || !token.equals(nativeDownloadToken) ||
-                    web == null || web.getUrl() == null ||
-                    !isTrusted(Uri.parse(web.getUrl()))) return "";
+            if (!bridgeAllowed(token)) return "";
             return getSharedPreferences("chhachh_push", MODE_PRIVATE)
                     .getString("current_fcm_token", "");
         }
@@ -260,25 +248,24 @@ public final class MainActivity extends Activity {
                 firebaseConfigLoading = false;
             }
             if (configured) runOnUiThread(() -> {
-                fetchNativeFcmToken();
-                requestNotificationPermissionOnce();
+                if (!isFinishing() && !isDestroyed()) fetchNativeFcmToken();
             });
         }, "chhachh-firebase-config").start();
     }
 
     private void requestNotificationPermissionOnce() {
-        if (Build.VERSION.SDK_INT < 33 ||
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
-            return;
-        final android.content.SharedPreferences prefs =
-                getSharedPreferences("chhachh_permissions", MODE_PRIVATE);
-        if (prefs.getBoolean("notification_asked", false)) return;
-        prefs.edit().putBoolean("notification_asked", true).apply();
-        if (web != null) web.postDelayed(() -> {
-            if (!isFinishing() && !isDestroyed())
-                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                        REQUEST_NOTIFICATION_PERMISSION);
-        }, 3000);
+        if (Build.VERSION.SDK_INT < 33 || !foreground || !trustedDocument ||
+                notificationPromptInFlight || isFinishing() || isDestroyed() ||
+                pendingPermission != null || pendingGeoCallback != null || fileCallback != null ||
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("chhachh_permissions", MODE_PRIVATE);
+        if (prefs.getBoolean("notification_prompt_launched_v16", false) ||
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) return;
+        notificationPromptInFlight = true;
+        try {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATION_PERMISSION);
+            prefs.edit().putBoolean("notification_prompt_launched_v16", true).apply();
+        } catch (RuntimeException error) { notificationPromptInFlight = false; }
     }
 
     private boolean isTrusted(Uri uri) {
@@ -347,30 +334,45 @@ public final class MainActivity extends Activity {
                 return true;
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) showOffline();
+                if (req.isForMainFrame()) {
+                    navigationFailed = true;
+                    trustedDocument = false;
+                    showOffline();
+                }
             }
             @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 handler.cancel(); // Never ignore invalid certificates.
-                showOffline();
+                if (error != null && java.util.Objects.equals(error.getUrl(), view.getUrl())) {
+                    navigationFailed = true;
+                    trustedDocument = false;
+                    showOffline();
+                }
             }
             @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                trustedDocument = false;
+                navigationFailed = false;
+                pendingChooserNonce = "";
+                if (url != null && isTrusted(Uri.parse(url))) lastTrustedUrl = url;
                 if (adManager != null) adManager.show("none");
                 nativeDownloadToken = UUID.randomUUID().toString();
                 nativeShareApps.clear();
                 ++navigationToken;
             }
             @Override public void onPageFinished(WebView view, String url) {
-                if (url != null && isTrusted(Uri.parse(url))) {
-                    view.evaluateJavascript("(function(){Object.defineProperty(window,'__chhachhNativeToken',{value:'"
-                        + nativeDownloadToken + "',configurable:true});"
-                        + "window.dispatchEvent(new Event('chhachh:native-share-ready'));})()", null);
-                }
-                ++navigationToken;
-                // Website owns its only loader; no native overlay or page jump.
-                if (url != null && isTrusted(Uri.parse(url))) {
-                    hideOffline();
+                if (view != web || navigationFailed || url == null || !isTrusted(Uri.parse(url)) ||
+                        view.getUrl() == null || !isTrusted(Uri.parse(view.getUrl()))) return;
+                trustedDocument = true;
+                final String token = nativeDownloadToken;
+                hideOffline();
+                view.evaluateJavascript("(function(){Object.defineProperty(window,'__chhachhNativeToken',{value:'"
+                        + token + "',configurable:true});"
+                        + "window.dispatchEvent(new Event('chhachh:native-share-ready'));"
+                        + "window.dispatchEvent(new Event('chhachh:native-fcm-token'));})()", result -> {
+                    if (view != web || !bridgeAllowed(token)) return;
+                    requestNotificationPermissionOnce();
                     refreshFirebaseClientConfig();
-                }
+                    fetchNativeFcmToken();
+                });
             }
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 recreate();
@@ -439,94 +441,6 @@ public final class MainActivity extends Activity {
         web.setDownloadListener((url, ua, disposition, mime, len) -> download(url, ua, disposition, mime));
         Uri launch = getIntent() == null ? null : getIntent().getData();
         web.loadUrl(isTrusted(launch) ? launch.toString() : HOME);
-    }
-
-    // Independent native release check. An old WebView document may still run
-    // old JS even after the Cloudflare site has been deployed.
-    private void checkCloudflareRelease() {
-        if (!releaseForeground || web == null || releaseRunning || fullscreenView != null) return;
-        String here = web.getUrl();
-        if (here == null || !isTrusted(Uri.parse(here))) return;
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (lastReleaseCheck != 0L && now - lastReleaseCheck < 60000L) return;
-        lastReleaseCheck = now;
-        releaseRunning = true;
-        new Thread(() -> {
-            String remote = null;
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(BUILD_ENDPOINT).openConnection();
-                conn.setRequestMethod("GET");
-                conn.setUseCaches(false);
-                conn.setRequestProperty("Cache-Control", "no-cache, no-store");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                if (conn.getResponseCode() == 200) {
-                    try (BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                        remote = reader.readLine();
-                    }
-                }
-            } catch (Exception ignored) {
-                // Offline is not an error: preserve the current page.
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-            final String target = remote == null ? "" : remote.trim();
-            runOnUiThread(() -> {
-                releaseRunning = false;
-                if (!releaseForeground || web == null || fullscreenView != null) return;
-                // Compare the whole V<major>.<minor> release, not just the V97 minor number.
-                if (!target.matches("V[0-9]{1,4}\\.[0-9]{1,9}-[A-Za-z0-9._-]{1,85}") ||
-                        target.equals(releaseReloaded)) return;
-                long remoteNumber;
-                try {
-                    String[] pair = target.substring(1, target.indexOf('-')).split("\\.");
-                    remoteNumber = Long.parseLong(pair[0]) * 1000000000L + Long.parseLong(pair[1]);
-                } catch (Exception badVersion) { return; }
-                if (remoteNumber <= 0) return;
-                // Never reload during draft entry, file selection, recording or posting.
-                final String script = """
-                    (function() {
-                      try {
-                        var local = String(document.body && document.body.dataset.build || '');
-                        var match = /^V(\\d+)\\.(\\d+)-/.exec(local);
-                        var current = match ? (Number(match[1]) * 1000000000 + Number(match[2])) : 0;
-                        if (!current || current >= __VERSION__ || document.hidden) return 'skip';
-                        var a = document.activeElement;
-                        if (a && a.matches('textarea,input,select,[contenteditable]')) return 'busy';
-                        if (document.querySelector('.is-recording,.is-uploading,[data-recording="1"],[data-submitting="1"]')) return 'busy';
-                        for (var f of document.querySelectorAll('input[type=file]')) {
-                          if (f.files && f.files.length) return 'busy';
-                        }
-                        for (var i of document.querySelectorAll('textarea,input:not([type=hidden]),[contenteditable=true]')) {
-                          if (i.isContentEditable && i.textContent.trim()) return 'busy';
-                          if ('value' in i && i.type !== 'checkbox' && i.type !== 'radio' &&
-                              i.value !== i.defaultValue) return 'busy';
-                        }
-                        if (typeof hasUnsavedReleaseWork === 'function' && hasUnsavedReleaseWork()) return 'busy';
-                        return 'ready';
-                      } catch (e) { return 'skip'; }
-                    })()
-                    """.replace("__VERSION__", Long.toString(remoteNumber));
-                web.evaluateJavascript(script, result -> {
-                    if (!releaseForeground || web == null || !"\"ready\"".equals(result)) return;
-                    String page = web.getUrl();
-                    if (page == null || !isTrusted(Uri.parse(page))) return;
-                    releaseReloaded = target; // one reload at most per build
-                    web.clearCache(true); // never clears cookies or localStorage
-                    Uri current = Uri.parse(page);
-                    Uri.Builder next = current.buildUpon().clearQuery();
-                    for (String key : current.getQueryParameterNames()) {
-                        if ("__mc_release".equals(key)) continue;
-                        for (String val : current.getQueryParameters(key))
-                            next.appendQueryParameter(key, val);
-                    }
-                    next.appendQueryParameter("__mc_release", target);
-                    web.loadUrl(next.build().toString());
-                });
-            });
-        }, "ChhachhReleaseCheck").start();
     }
 
     // Android 15+ enforces edge-to-edge windows for target SDK 35+. The WebView
@@ -716,7 +630,7 @@ public final class MainActivity extends Activity {
         pendingGeoCallback = null;
         pendingGeoOrigin = null;
         returningFromLocationSettings = false;
-        if (cb != null) cb.invoke(origin, allowed, allowed);
+        if (cb != null) cb.invoke(origin, allowed && trustedDocument && isTrusted(Uri.parse(origin)), false);
     }
 
     private void afterLocationPermission() {
@@ -739,7 +653,7 @@ public final class MainActivity extends Activity {
     }
 
     private void handleGeolocationRequest(String origin, GeolocationPermissions.Callback callback) {
-        if (origin == null || !isTrusted(Uri.parse(origin)) || isFinishing()) {
+        if (!trustedDocument || origin == null || !isTrusted(Uri.parse(origin)) || isFinishing()) {
             callback.invoke(origin, false, false);
             return;
         }
@@ -754,7 +668,7 @@ public final class MainActivity extends Activity {
 
     // Only trusted HTTPS pages may receive Android microphone/camera access.
     private void handleMediaRequest(PermissionRequest req) {
-        if (!isTrusted(req.getOrigin())) {
+        if (!trustedDocument || !isTrusted(req.getOrigin())) {
             req.deny();
             return;
         }
@@ -790,7 +704,11 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] perms, int[] grants) {
         super.onRequestPermissionsResult(request, perms, grants);
-        if (request == REQUEST_NOTIFICATION_PERMISSION) return;
+        if (request == REQUEST_NOTIFICATION_PERMISSION) {
+            notificationPromptInFlight = false;
+            signalNativeFcmToken();
+            return;
+        }
         if (request == REQUEST_GEOLOCATION_PERMISSION) {
             afterLocationPermission();
             return;
@@ -906,7 +824,7 @@ public final class MainActivity extends Activity {
     // The navigation token exists only in a trusted top-level Chhachh document.
     public final class NativeShare {
         private boolean valid(String token) {
-            return token != null && token.equals(nativeDownloadToken);
+            return bridgeAllowed(token);
         }
 
         private int rankApp(String pkg) {
@@ -959,7 +877,9 @@ public final class MainActivity extends Activity {
                         drawable.setBounds(0,0,px,px);
                         drawable.draw(canvas);
                         ByteArrayOutputStream output = new ByteArrayOutputStream();
-                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 85, output)) continue;
+                        boolean encoded = bitmap.compress(Bitmap.CompressFormat.PNG, 85, output);
+                        bitmap.recycle();
+                        if (!encoded) continue;
                         String icon = "data:image/png;base64," +
                                 Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP);
                         if (icon.length() > 95000) continue;
@@ -993,20 +913,24 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {return false;}
             final String shareUrl = uri.toString();
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (!bridgeAllowed(token) || isFinishing() || isDestroyed()) return;
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("text/plain");
                 send.setComponent(component);
                 send.putExtra(Intent.EXTRA_TEXT,shareUrl);
                 send.putExtra(Intent.EXTRA_SUBJECT,"Chhachh");
                 try {startActivity(send);}
-                catch (Exception ignored) { /* Target was uninstalled or changed. */ }
+                catch (ActivityNotFoundException | SecurityException unavailable) {
+                    send.setComponent(null);
+                    try { startActivity(Intent.createChooser(send, "Share")); }
+                    catch (ActivityNotFoundException ignored) { }
+                }
             });
             return true;
         }
         @JavascriptInterface public boolean openPost(String token, String url, String title,
                                                      String kind, int id) {
-            if (token == null || !token.equals(nativeDownloadToken) ||
+            if (!bridgeAllowed(token) ||
                     url == null || url.length() > 2048 || id < 1 ||
                     !("post".equals(kind) || "shop".equals(kind) || "vote".equals(kind)
                       || "announcement".equals(kind))) return false;
@@ -1017,7 +941,7 @@ public final class MainActivity extends Activity {
             final String label = title != null && title.length() <= 100 && !title.trim().isEmpty()
                     ? title.trim() : "Chhachh";
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (!bridgeAllowed(token) || isFinishing() || isDestroyed()) return;
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("text/plain");
                 send.putExtra(Intent.EXTRA_TEXT, target);
@@ -1042,7 +966,7 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface public boolean open(String token, String url, String title) {
-            if (token == null || !token.equals(nativeDownloadToken) ||
+            if (!bridgeAllowed(token) ||
                     url == null || url.length() > 2048) return false;
             Uri uri;
             try { uri = Uri.parse(url); }
@@ -1052,7 +976,7 @@ public final class MainActivity extends Activity {
             final String label = title != null && title.length() <= 100 && !title.trim().isEmpty()
                     ? title.trim() : "Chhachh";
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (!bridgeAllowed(token) || isFinishing() || isDestroyed()) return;
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("text/plain");
                 send.putExtra(Intent.EXTRA_TEXT, target);
@@ -1073,7 +997,7 @@ public final class MainActivity extends Activity {
         private long expectedBytes, writtenBytes;
         private int activeId, serial;
         private boolean valid(String token) {
-            return token != null && token.equals(nativeDownloadToken);
+            return bridgeAllowed(token);
         }
         private void clear(boolean keep) {
             try { if (output != null) output.close(); } catch (Exception ignored) { }
@@ -1203,7 +1127,7 @@ public final class MainActivity extends Activity {
         subtitle.setTextColor(0xff475569);
         Button retry = new Button(this);
         retry.setText("Try again");
-        retry.setOnClickListener(v -> { hideOffline(); web.loadUrl(HOME); });
+        retry.setOnClickListener(v -> { hideOffline(); if (web != null) web.loadUrl(lastTrustedUrl); });
         content.addView(title);
         content.addView(subtitle);
         content.addView(retry);
@@ -1247,8 +1171,7 @@ public final class MainActivity extends Activity {
         });
     }
     @Override protected void onPause() {
-        releaseForeground = false;
-        releaseHandler.removeCallbacks(releaseTimer);
+        foreground = false;
         if (web != null) web.onPause();
         super.onPause();
     }
@@ -1260,14 +1183,15 @@ public final class MainActivity extends Activity {
             if (pendingGeoCallback != null) finishGeolocation(
                     hasLocationPermission() && isDeviceLocationOn());
         }
-        releaseForeground = true;
-        releaseHandler.removeCallbacks(releaseTimer);
-        releaseHandler.postDelayed(releaseTimer, 1500L);
+        foreground = true;
+        requestNotificationPermissionOnce();
+        if (trustedDocument) signalNativeFcmToken();
         if (ChhachhApplication.ready(this)) fetchNativeFcmToken();
     }
     @Override protected void onDestroy() {
-        releaseForeground = false;
-        releaseHandler.removeCallbacks(releaseTimer);
+        foreground = false;
+        trustedDocument = false;
+        pendingChooserNonce = "";
         if (pendingGeoCallback != null) finishGeolocation(false);
         if (pendingPermission != null) {
             pendingPermission.deny();
