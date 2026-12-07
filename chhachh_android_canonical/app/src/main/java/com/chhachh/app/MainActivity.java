@@ -277,6 +277,7 @@ public final class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.WHITE);
         setContentView(root);
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         web = new WebView(this);
         web.setBackgroundColor(Color.WHITE);
         web.setVerticalScrollBarEnabled(false);
@@ -1239,7 +1240,9 @@ public final class MainActivity extends Activity {
             super.onBackPressed(); return;
         }
         // In-app Back closes the existing media overlay before navigating.
-        web.evaluateJavascript("(function(){try{if(typeof FEED_VIDEO_EXPANDED!=='undefined'"
+        web.evaluateJavascript("(function(){try{var share=document.querySelector('.mc-share-overlay');"
+            + "if(share&&typeof share.__closeShare==='function'){share.__closeShare();return true;}"
+            + "if(typeof FEED_VIDEO_EXPANDED!=='undefined'"
             + "&&FEED_VIDEO_EXPANDED&&typeof closeExpandedFeedVideo==='function'){"
             + "closeExpandedFeedVideo();return true;}"
             + "if(document.querySelector('.post-photo-expanded-layer')"
