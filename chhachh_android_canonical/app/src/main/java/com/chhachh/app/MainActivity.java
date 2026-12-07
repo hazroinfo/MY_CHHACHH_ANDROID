@@ -120,6 +120,22 @@ public final class MainActivity extends Activity {
     private boolean navigationFailed = false, notificationPromptInFlight = false, foreground = false;
     private String lastTrustedUrl = HOME;
     private boolean webEngineSupported = false;
+    private Object systemBackCallback;
+    private boolean backPending;
+
+    // Keep Android 13+ API types isolated from older Android class loading.
+    private static final class ModernBack {
+        static Object register(MainActivity activity) {
+            android.window.OnBackInvokedCallback callback = activity::handleAppBack;
+            activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            return callback;
+        }
+        static void unregister(MainActivity activity, Object callback) {
+            activity.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                    (android.window.OnBackInvokedCallback) callback);
+        }
+    }
     private FrameLayout engineNotice;
     private boolean bridgeAllowed(String token) {
         return trustedDocument && token != null && token.equals(nativeDownloadToken);
@@ -266,6 +282,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= 33) systemBackCallback = ModernBack.register(this);
         ChhachhFirebaseMessagingService.ensureChannels(this);
         // Native Firebase initializes from the owner's saved client configuration,
         // fetched from Chhachh after install. Server credentials are NEVER in this app.
@@ -1235,12 +1252,28 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (fullscreenView != null) { exitVideoFullscreen(); return; }
-        if (web == null || !isTrusted(Uri.parse(String.valueOf(web.getUrl())))) {
-            super.onBackPressed(); return;
+        handleAppBack();
+    }
+
+    private void finishBackNavigation() {
+        if (Build.VERSION.SDK_INT < 33) {
+            super.onBackPressed();
+        } else if (!isTaskRoot() || !moveTaskToBack(false)) {
+            finishAfterTransition();
         }
-        // In-app Back closes the existing media overlay before navigating.
-        web.evaluateJavascript("(function(){try{var share=document.querySelector('.mc-share-overlay');"
+    }
+
+    private void handleAppBack() {
+        if (isFinishing() || isDestroyed() || backPending) return;
+        if (fullscreenView != null) { exitVideoFullscreen(); return; }
+        final WebView current = web;
+        if (current == null || !isTrusted(Uri.parse(String.valueOf(current.getUrl())))) {
+            finishBackNavigation(); return;
+        }
+        final long page = navigationToken;
+        backPending = true;
+        // One navigation owner for hardware Back and Android 13+ predictive Back.
+        current.evaluateJavascript("(function(){try{var share=document.querySelector('.mc-share-overlay');"
             + "if(share&&typeof share.__closeShare==='function'){share.__closeShare();return true;}"
             + "if(typeof FEED_VIDEO_EXPANDED!=='undefined'"
             + "&&FEED_VIDEO_EXPANDED&&typeof closeExpandedFeedVideo==='function'){"
@@ -1248,9 +1281,11 @@ public final class MainActivity extends Activity {
             + "if(document.querySelector('.post-photo-expanded-layer')"
             + "&&typeof closeExpandedPostPhoto==='function'){closeExpandedPostPhoto();return true;}"
             + "}catch(e){}return false;})()", result -> {
+            backPending = false;
+            if (isFinishing() || isDestroyed() || web != current || navigationToken != page) return;
             if ("true".equals(result)) return;
-            if (web != null && web.canGoBack()) web.goBack();
-            else MainActivity.super.onBackPressed();
+            if (current.canGoBack()) current.goBack();
+            else finishBackNavigation();
         });
     }
     @Override protected void onPause() {
@@ -1277,6 +1312,10 @@ public final class MainActivity extends Activity {
         if (ChhachhApplication.ready(this)) fetchNativeFcmToken();
     }
     @Override protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && systemBackCallback != null) {
+            ModernBack.unregister(this, systemBackCallback);
+            systemBackCallback = null;
+        }
         foreground = false;
         trustedDocument = false;
         pendingChooserNonce = "";
