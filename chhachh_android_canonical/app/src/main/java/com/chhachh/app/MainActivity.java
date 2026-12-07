@@ -876,7 +876,7 @@ public final class MainActivity extends Activity {
         }
 
         private int rankApp(String pkg) {
-            if ("com.whatsapp".equals(pkg)) return 0;
+            if ("com.whatsapp".equals(pkg) || "com.whatsapp.w4b".equals(pkg)) return 0;
             if ("com.facebook.orca".equals(pkg)) return 1;
             if ("org.telegram.messenger".equals(pkg)) return 2;
             if ("com.facebook.katana".equals(pkg)) return 3;
@@ -888,70 +888,102 @@ public final class MainActivity extends Activity {
             return 100;
         }
 
-        // Return the ORIGINAL Android installed app labels and icons. The
-        // resulting tiles are displayed inside the ONE Chhachh Share sheet.
-        // No fake/social brand images are shipped with the website.
-        @JavascriptInterface public String listShareApps(String token) {
-            if (!valid(token)) return "[]";
-            JSONArray result = new JSONArray();
+        // The snapshot is scoped to a trusted document and rebuilt only when
+        // a new sheet opens. Return small pages so icons do not block the WebView.
+        private final ArrayList<ResolveInfo> shareTargets = new ArrayList<>();
+        private String shareSnapshotToken = "";
+        private void rebuildShareTargets(String token) {
+            shareTargets.clear();
+            nativeShareApps.clear();
+            shareSnapshotToken = token;
+            PackageManager pm = getPackageManager();
+            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain");
+            java.util.List<ResolveInfo> candidates = new ArrayList<>(
+                    pm.queryIntentActivities(send, PackageManager.MATCH_DEFAULT_ONLY));
+            candidates.sort((a,b) -> {
+                String ap = a.activityInfo == null ? "" : a.activityInfo.packageName;
+                String bp = b.activityInfo == null ? "" : b.activityInfo.packageName;
+                int rank = Integer.compare(rankApp(ap),rankApp(bp));
+                if (rank != 0) return rank;
+                return String.valueOf(a.loadLabel(pm)).compareToIgnoreCase(String.valueOf(b.loadLabel(pm)));
+            });
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            for (ResolveInfo item : candidates) {
+                if (item.activityInfo == null || !item.activityInfo.exported || !item.activityInfo.enabled) continue;
+                String pkg = item.activityInfo.packageName;
+                if (pkg == null || pkg.equals(getPackageName()) || !seen.add(pkg)) continue;
+                shareTargets.add(item);
+            }
+        }
+
+        private JSONObject shareTile(ResolveInfo item,int index) throws Exception {
+            PackageManager pm = getPackageManager();
+            String pkg = item.activityInfo.packageName;
+            android.content.pm.ApplicationInfo info = pm.getApplicationInfo(pkg,0);
+            Drawable drawable = pm.getApplicationIcon(info);
+            if (drawable == null) return null;
+            int px = Math.max(48, Math.min(Math.round(48 * getResources().getDisplayMetrics().density),96));
+            Bitmap bitmap = Bitmap.createBitmap(px,px,Bitmap.Config.ARGB_8888);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            boolean encoded;
             try {
-                PackageManager pm = getPackageManager();
-                Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain");
-                java.util.List<ResolveInfo> candidates = new ArrayList<>(
-                        pm.queryIntentActivities(send, PackageManager.MATCH_DEFAULT_ONLY));
-                candidates.sort((a, b) -> {
-                    String ap = a.activityInfo == null ? "" : a.activityInfo.packageName;
-                    String bp = b.activityInfo == null ? "" : b.activityInfo.packageName;
-                    int x = rankApp(ap);
-                    int y = rankApp(bp);
-                    if (x != y) return Integer.compare(x,y);
-                    return String.valueOf(a.loadLabel(pm))
-                            .compareToIgnoreCase(String.valueOf(b.loadLabel(pm)));
-                });
-                nativeShareApps.clear();
-                java.util.HashSet<String> seen = new java.util.HashSet<>();
-                for (ResolveInfo item : candidates) {
-                    if (result.length() >= 16) break;
-                    try {
-                        if (item.activityInfo == null || !item.activityInfo.exported) continue;
-                        String pkg = item.activityInfo.packageName;
-                        if (pkg == null || pkg.equals(getPackageName()) || seen.contains(pkg)) continue;
-                        Drawable drawable = item.loadIcon(pm);
-                        if (drawable == null) continue;
-                        int px = Math.round(48 * getResources().getDisplayMetrics().density);
-                        px = Math.max(48, Math.min(px, 96));
-                        Bitmap bitmap = Bitmap.createBitmap(px,px,Bitmap.Config.ARGB_8888);
-                        Canvas canvas = new Canvas(bitmap);
-                        drawable.setBounds(0,0,px,px);
-                        drawable.draw(canvas);
-                        ByteArrayOutputStream output = new ByteArrayOutputStream();
-                        boolean encoded = bitmap.compress(Bitmap.CompressFormat.PNG, 85, output);
-                        bitmap.recycle();
-                        if (!encoded) continue;
-                        String icon = "data:image/png;base64," +
-                                Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP);
-                        if (icon.length() > 95000) continue;
-                        String id = "app" + result.length();
-                        nativeShareApps.put(id, new ComponentName(pkg,item.activityInfo.name));
-                        JSONObject row = new JSONObject();
-                        row.put("id",id);
-                        row.put("label", String.valueOf(item.loadLabel(pm)));
-                        row.put("icon",icon);
-                        result.put(row);
-                        seen.add(pkg);
-                    } catch (Exception ignored) {
-                        // One broken installed app icon cannot hide ALL other real apps.
+                Canvas canvas = new Canvas(bitmap);
+                drawable.setBounds(0,0,px,px);
+                drawable.draw(canvas);
+                encoded = bitmap.compress(Bitmap.CompressFormat.PNG,100,output);
+            } finally { bitmap.recycle(); }
+            if (!encoded) return null;
+            String icon = "data:image/png;base64," + Base64.encodeToString(output.toByteArray(),Base64.NO_WRAP);
+            if (icon.length()>95000) return null;
+            String label = String.valueOf(pm.getApplicationLabel(info));
+            if (label.length()>80) label=label.substring(0,80);
+            String id = "app"+index;
+            nativeShareApps.put(id,new ComponentName(pkg,item.activityInfo.name));
+            JSONObject row=new JSONObject();
+            row.put("id",id); row.put("label",label); row.put("icon",icon);
+            return row;
+        }
+
+        private synchronized JSONObject sharePage(String token,int offset,int count) {
+            JSONObject response=new JSONObject();
+            JSONArray items=new JSONArray();
+            int next=-1;
+            try {
+                if (valid(token) && offset>=0) {
+                    if(offset==0) rebuildShareTargets(token);
+                    if(token.equals(shareSnapshotToken) && offset<=shareTargets.size()) {
+                        int i=offset;
+                        while(i<shareTargets.size() && items.length()<count) {
+                            int index=i++;
+                            try {
+                                JSONObject tile=shareTile(shareTargets.get(index),index);
+                                if(tile!=null)items.put(tile);
+                            } catch(Exception ignored) { /* Broken icon: keep other apps available. */ }
+                        }
+                        if(i<shareTargets.size())next=i;
                     }
                 }
-            } catch (Exception ignored) {
-                // Missing resolver services: do not invent external app destinations.
+                response.put("items",items);
+                response.put("next",next);
+                response.put("total",valid(token)&&token.equals(shareSnapshotToken)?shareTargets.size():0);
+            } catch(Exception ignored) {
+                return new JSONObject();
             }
-            return result.toString();
+            return response;
+        }
+
+        @JavascriptInterface public String listShareApps(String token) {
+            JSONArray items=sharePage(token,0,16).optJSONArray("items");
+            return items==null?"[]":items.toString();
+        }
+
+        @JavascriptInterface public String listShareAppsPage(String token,int offset) {
+            return sharePage(token,offset,12).toString();
         }
 
         @JavascriptInterface public boolean sendToShareApp(String token, String url, String id) {
             if (!valid(token) || url == null || url.length() > 2048 ||
-                    id == null || !id.matches("app[0-9]{1,2}")) return false;
+                    id == null || !id.matches("app[0-9]{1,6}")) return false;
             ComponentName component = nativeShareApps.get(id);
             Uri uri;
             try { uri = Uri.parse(url); } catch (Exception ignored) {return false;}
