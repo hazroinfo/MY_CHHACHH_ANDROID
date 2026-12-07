@@ -41,11 +41,21 @@ try{
  const xml=fs.readFileSync('runtime-proof/share-chooser.xml','utf8');
  assert.match(xml,/com\.android\.(intentresolver|systemui)|com\.google\.android\.intentresolver|chooser|resolver/i,'Real Android chooser');
  adb('shell','input','keyevent','4');
- // Use an in-memory test sheet only; prove hardware Back closes it without navigating.
- await sleep(1200);
- assert.equal(await evaluate(`(()=>{const d=document.createElement('div');d.className='mc-share-overlay';d.__closeShare=()=>d.remove();document.body.append(d);return true})()`),true);
- adb('shell','input','keyevent','4');await sleep(900);
+ // Verify the chooser really returned focus to the app before testing hardware Back.
+ let focused=false;
+ for(let i=0;i<20;i++){if(/mCurrentFocus=.*com\.chhachh\.app/.test(adb('shell','dumpsys','window'))){focused=true;break;}await sleep(300);}
+ assert.ok(focused,'Android chooser returned focus to Chhachh');
+ const before=await evaluate('location.href');
  assert.equal(await evaluate("!!document.querySelector('.mc-share-overlay')"),false);
+ // A synthetic overlay tests the native Back contract; not a real logged-in share.
+ assert.equal(await evaluate(`(()=>{const d=document.createElement('div');d.className='mc-share-overlay';d.__closeShare=()=>d.remove();document.body.append(d);return true})()`),true);
+ assert.equal(await evaluate("!!document.querySelector('.mc-share-overlay')"),true);
+ adb('shell','input','keyevent','4');
+ let closed=false;
+ for(let i=0;i<20;i++){if(!await evaluate("!!document.querySelector('.mc-share-overlay')")){closed=true;break;}await sleep(200);}
+ assert.ok(closed,'Hardware Back closed the in-memory share sheet');
+ assert.equal(await evaluate('location.href'),before,'Back must not navigate while closing a share sheet');
+ assert.match(adb('shell','dumpsys','window'),/mCurrentFocus=.*com\.chhachh\.app/,'Chhachh stays foreground');
  fs.writeFileSync('runtime-proof/native-share-result.json',JSON.stringify({ok:true,...data,chooser:true,wrongTokenRejected:true,foreignUrlRejected:true,backClosesSheet:true},null,2));
  console.log('PASS actual Android PackageManager share bridge, genuine PNG icons, token and origin checks, Android chooser and Back; targets='+data.items.length);
 }finally{ws?.close();adb('forward','--remove','tcp:9222');}
