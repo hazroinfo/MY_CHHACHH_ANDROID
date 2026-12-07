@@ -5,7 +5,7 @@ on:
     branches: ['release/chhachh-play-v155-qa']
     paths:
       - 'chhachh_android_canonical/**'
-      - '.github/workflows/chhachh-play-v155-qa.yml'
+      - '.github/workflows/chhachh-play-v154-qa.yml'
 permissions:
   contents: read
 concurrency:
