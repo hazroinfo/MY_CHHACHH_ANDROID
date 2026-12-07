@@ -169,8 +169,21 @@ jobs:
             adb shell uiautomator dump /sdcard/window.xml
             adb pull /sdcard/window.xml runtime-proof/window.xml
             adb exec-out screencap -p > runtime-proof/launch.png
+            if [ "${{ matrix.api }}" = "36" ]; then
+              grep -q 'Allow chhachh to send you notifications' runtime-proof/window.xml
+              adb shell pm grant com.chhachh.app android.permission.POST_NOTIFICATIONS
+              adb shell am start -W -n com.chhachh.app/.MainActivity
+              sleep 12
+              adb shell uiautomator dump /sdcard/after-permission.xml
+              adb pull /sdcard/after-permission.xml runtime-proof/after-permission.xml
+              adb exec-out screencap -p > runtime-proof/after-permission.png
+              if grep -q 'WebView update required' runtime-proof/after-permission.xml; then exit 1; fi
+            else
+              grep -q 'WebView update required' runtime-proof/window.xml
+            fi
             adb logcat -d > runtime-proof/logcat.txt
             if grep -A 12 'FATAL EXCEPTION' runtime-proof/logcat.txt | grep -q 'Process: com.chhachh.app'; then exit 1; fi
+            if grep -E 'Uncaught SyntaxError.*source: https://chhachh.com' runtime-proof/logcat.txt; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

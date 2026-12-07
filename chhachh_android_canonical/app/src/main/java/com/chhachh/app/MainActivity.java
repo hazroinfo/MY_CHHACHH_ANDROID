@@ -119,6 +119,8 @@ public final class MainActivity extends Activity {
     private volatile boolean trustedDocument = false;
     private boolean navigationFailed = false, notificationPromptInFlight = false, foreground = false;
     private String lastTrustedUrl = HOME;
+    private boolean webEngineSupported = false;
+    private FrameLayout engineNotice;
     private boolean bridgeAllowed(String token) {
         return trustedDocument && token != null && token.equals(nativeDownloadToken);
     }
@@ -128,7 +130,8 @@ public final class MainActivity extends Activity {
         setIntent(intent);
         if (intent == null || web == null) return;
         if (Intent.ACTION_VIEW.equals(intent.getAction()) && isTrusted(intent.getData())) {
-            web.loadUrl(intent.getData().toString());
+            if (webEngineSupported) web.loadUrl(intent.getData().toString());
+            else lastTrustedUrl = intent.getData().toString();
             return;
         }
         final String action = intent.getAction();
@@ -256,6 +259,7 @@ public final class MainActivity extends Activity {
     private boolean isTrusted(Uri uri) {
         String host = uri == null ? null : uri.getHost();
         return uri != null && "https".equalsIgnoreCase(uri.getScheme()) &&
+                uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443) &&
                 host != null && (host.equalsIgnoreCase("chhachh.com") ||
                 host.equalsIgnoreCase("www.chhachh.com"));
     }
@@ -420,7 +424,70 @@ public final class MainActivity extends Activity {
         web.addJavascriptInterface(nativeNotifications, "ChhachhNativeNotifications");
         web.setDownloadListener((url, ua, disposition, mime, len) -> download(url, ua, disposition, mime));
         Uri launch = getIntent() == null ? null : getIntent().getData();
-        web.loadUrl(isTrusted(launch) ? launch.toString() : HOME);
+        lastTrustedUrl = isTrusted(launch) ? launch.toString() : HOME;
+        startWithCompatibleWebView();
+    }
+
+
+    // The production JavaScript uses Object.hasOwn and modern language syntax.
+    // Detect those capabilities before navigating; an obsolete engine must not
+    // render a blank website or a permanently spinning header.
+    private void startWithCompatibleWebView() {
+        if (web == null || isFinishing() || isDestroyed()) return;
+        final WebView candidate = web;
+        final String probe = "(function(){try{var f=new Function('var x={a:1};var y=x?.a??0;y||=2;return y===1;');"
+                + "return f()&&typeof Object.hasOwn==='function'&&typeof Promise==='function'"
+                + "&&typeof AbortController==='function'&&typeof ResizeObserver==='function';}"
+                + "catch(e){return false;}})()";
+        candidate.evaluateJavascript(probe, result -> {
+            if (candidate != web || isFinishing() || isDestroyed()) return;
+            webEngineSupported = "true".equals(result);
+            if (!webEngineSupported) { showEngineNotice(); return; }
+            if (engineNotice != null) { root.removeView(engineNotice); engineNotice = null; }
+            candidate.setVisibility(View.VISIBLE);
+            candidate.loadUrl(lastTrustedUrl);
+        });
+    }
+
+    private void showEngineNotice() {
+        if (engineNotice != null) return;
+        web.setVisibility(View.GONE);
+        trustedDocument = false;
+        engineNotice = new FrameLayout(this);
+        engineNotice.setBackgroundColor(Color.WHITE);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER);
+        int pad = (int)(28 * getResources().getDisplayMetrics().density);
+        content.setPadding(pad,pad,pad,pad);
+        TextView title = new TextView(this);
+        title.setText("WebView update required");
+        title.setTextSize(22);
+        title.setTextColor(0xff111827);
+        title.setGravity(Gravity.CENTER);
+        TextView detail = new TextView(this);
+        detail.setText("Update Android System WebView or Google Chrome in Google Play, then reopen Chhachh. Your account and data will be kept.");
+        detail.setTextSize(15);
+        detail.setTextColor(0xff475569);
+        detail.setGravity(Gravity.CENTER);
+        Button update = new Button(this);
+        update.setText("Update WebView");
+        update.setOnClickListener(v -> {
+            String packageName = "com.google.android.webview";
+            android.content.pm.PackageInfo provider = androidx.webkit.WebViewCompat.getCurrentWebViewPackage(this);
+            if (provider != null && "com.android.chrome".equals(provider.packageName)) packageName = provider.packageName;
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id="+packageName))); }
+            catch (ActivityNotFoundException e) { openOutside(Uri.parse("https://play.google.com/store/apps/details?id="+packageName)); }
+        });
+        Button retry = new Button(this);
+        retry.setText("Check again");
+        retry.setOnClickListener(v -> startWithCompatibleWebView());
+        content.addView(title);
+        content.addView(detail);
+        content.addView(update);
+        content.addView(retry);
+        engineNotice.addView(content,new FrameLayout.LayoutParams(-1,-1));
+        root.addView(engineNotice,new FrameLayout.LayoutParams(-1,-1));
     }
 
     // Android 15+ enforces edge-to-edge windows for target SDK 35+. The WebView
@@ -1128,8 +1195,8 @@ public final class MainActivity extends Activity {
         fullscreenView = null;
         web.setVisibility(View.VISIBLE);
         root.requestApplyInsets();
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR |
+                (Build.VERSION.SDK_INT >= 27 ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
         if (fullscreenCallback != null) fullscreenCallback.onCustomViewHidden();
         fullscreenCallback = null;
     }
