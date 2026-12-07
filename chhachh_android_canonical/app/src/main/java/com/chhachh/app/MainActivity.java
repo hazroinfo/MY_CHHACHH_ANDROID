@@ -124,6 +124,7 @@ public final class MainActivity extends Activity {
     private boolean backPending;
 
     // Keep Android 13+ API types isolated from older Android class loading.
+    @android.annotation.TargetApi(33)
     private static final class ModernBack {
         static Object register(MainActivity activity) {
             android.window.OnBackInvokedCallback callback = activity::handleAppBack;
