@@ -1,0 +1,170 @@
+name: Chhachh 1.5.4 production candidate QA
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/chhachh-play-v154-qa']
+    paths:
+      - 'chhachh_android_canonical/**'
+      - '.github/workflows/chhachh-play-v154-qa.yml'
+permissions:
+  contents: read
+concurrency:
+  group: chhachh-play-v154
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            chhachh_Android_Professional_Native_Source.zip
+            chhachh_android_canonical/
+      - name: Assemble one canonical Android source project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android-release
+          unzip -q chhachh_Android_Professional_Native_Source.zip -d android-release -x \
+            'app/src/main/java/com/chhachh/app/MainActivity.java' \
+            'app/src/main/java/com/chhachh/app/ChhachhAdManager.java' \
+            'app/src/main/java/com/chhachh/app/ChhachhApplication.java' \
+            'app/src/main/java/com/chhachh/app/ChhachhFirebaseMessagingService.java' \
+            'app/build.gradle' 'app/src/main/AndroidManifest.xml' \
+            'app/src/main/res/drawable-nodpi/chhachh_launcher_exact.png' \
+            'app/src/main/res/drawable/chhachh_notification.xml'
+          cp -a chhachh_android_canonical/app/. android-release/app/
+          cd android-release
+          test "$(find app/src/main -name MainActivity.java | wc -l)" -eq 1
+          grep -q 'versionCode 16' app/build.gradle
+          grep -q "versionName '1.5.4'" app/build.gradle
+          grep -q "applicationId 'com.chhachh.app'" app/build.gradle
+          grep -q 'targetSdk 36' app/build.gradle
+          grep -q 'POST_NOTIFICATIONS' app/src/main/AndroidManifest.xml
+          grep -q 'ChhachhNativeAdsBridge' app/src/main/java/com/chhachh/app/ChhachhAdManager.java
+          ! grep -q 'checkCloudflareRelease' app/src/main/java/com/chhachh/app/MainActivity.java
+          ! grep -q 'class NativeAds' app/src/main/java/com/chhachh/app/MainActivity.java
+          test -z "$(find app/src -name '*.jks' -o -name '*.keystore')"
+          cat build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Compile debug APK and release bundle
+        working-directory: android-release
+        run: gradle --no-daemon --stacktrace :app:assembleDebug :app:bundleRelease
+      - name: Verify bundle and APK identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p proof
+          apk=android-release/app/build/outputs/apk/debug/app-debug.apk
+          aab=android-release/app/build/outputs/bundle/release/app-release.aab
+          test -s "$apk"
+          test -s "$aab"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > proof/apk-badging.txt
+          grep -q "name='com.chhachh.app' versionCode='16' versionName='1.5.4'" proof/apk-badging.txt
+          grep -q "targetSdkVersion:'36'" proof/apk-badging.txt
+          unzip -t "$aab" > proof/aab-zip-validation.txt
+          unzip -Z1 "$aab" | grep -Fx 'base/manifest/AndroidManifest.xml'
+          cp "$aab" proof/Chhachh_v1.5.4_v16_UNSIGNED.aab
+          sha256sum "$apk" "$aab" > proof/build-sha256.txt
+      - name: Android lint
+        working-directory: android-release
+        run: gradle --no-daemon :app:lintRelease
+      - name: Preserve existing Play upload signature when configured
+        env:
+          KEY_B64: ${{ secrets.CHHACHH_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.CHHACHH_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CHHACHH_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.CHHACHH_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEY_B64" || -z "$STORE_PASS" || -z "$KEY_ALIAS" || -z "$KEY_PASS" ]]; then
+            echo 'NOT SIGNED: original key secrets are not configured in this runner.' | tee proof/signing-status.txt
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$KEY_B64" | base64 -d > "$tmp/upload.jks"
+          chmod 600 "$tmp/upload.jks"
+          expected='67:D9:77:E7:CB:B4:0A:A4:CE:91:66:89:7D:D8:36:1E:6A:BB:E8:6D:01:55:7D:AB:D8:22:AE:52:AF:FE:FE:C9'
+          actual=$(keytool -list -v -keystore "$tmp/upload.jks" -storepass:env STORE_PASS -alias "$KEY_ALIAS" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
+          test "$actual" = "$expected"
+          signed=proof/Chhachh_v1.5.4_v16_SIGNED_QA.aab
+          jarsigner -keystore "$tmp/upload.jks" -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar "$signed" proof/Chhachh_v1.5.4_v16_UNSIGNED.aab "$KEY_ALIAS"
+          jarsigner -verify "$signed" > proof/signing-status.txt
+          actual=$(keytool -printcert -jarfile "$signed" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
+          test "$actual" = "$expected"
+          printf '\nVerified original Play upload certificate: %s\n' "$actual" >> proof/signing-status.txt
+          sha256sum "$signed" >> proof/build-sha256.txt
+      - name: Upload candidate and build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chhachh-v154-build-evidence
+          path: |
+            proof/
+            android-release/app/build/reports/lint-results-release.*
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chhachh-v154-debug-apk
+          path: android-release/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+  android-smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 36]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chhachh-v154-debug-apk
+          path: apks
+      - name: Verify KVM is available
+        run: |
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Install, start and inspect Android app
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          disable-animations: true
+          emulator-boot-timeout: 480
+          script: |
+            adb install -r apks/app-debug.apk
+            adb logcat -c
+            adb shell am start -W -n com.chhachh.app/.MainActivity
+            sleep 20
+            adb shell pidof com.chhachh.app
+            mkdir -p runtime-proof
+            adb shell dumpsys package com.chhachh.app > runtime-proof/package.txt
+            adb shell uiautomator dump /sdcard/window.xml
+            adb pull /sdcard/window.xml runtime-proof/window.xml
+            adb exec-out screencap -p > runtime-proof/launch.png
+            adb logcat -d > runtime-proof/logcat.txt
+            if grep -A 12 'FATAL EXCEPTION' runtime-proof/logcat.txt | grep -q 'Process: com.chhachh.app'; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chhachh-v154-runtime-api-${{ matrix.api }}
+          path: runtime-proof/
+          if-no-files-found: warn
