@@ -1292,7 +1292,12 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         foreground = false;
         if (adManager != null) adManager.pause();
-        if (web != null) web.onPause();
+        if (web != null) {
+            web.onPause();
+            // Persist the WebView cookie jar before the activity can be stopped or killed.
+            // The server remains authoritative for session expiry and revocation.
+            CookieManager.getInstance().flush();
+        }
         super.onPause();
     }
     @Override protected void onResume() {

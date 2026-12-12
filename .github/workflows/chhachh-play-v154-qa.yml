@@ -2,14 +2,14 @@ name: Chhachh 1.5.5 production candidate QA
 on:
   workflow_dispatch:
   push:
-    branches: ['release/chhachh-play-v155-qa']
+    branches: ['release/chhachh-play-v155-qa', 'fix/chhachh-v155-session-persistence-qa']
     paths:
       - 'chhachh_android_canonical/**'
       - '.github/workflows/chhachh-play-v154-qa.yml'
 permissions:
   contents: read
 concurrency:
-  group: chhachh-play-v155
+  group: chhachh-play-v155-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:

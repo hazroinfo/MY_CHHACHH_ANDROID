@@ -23,6 +23,7 @@ if [ "$1" = "36" ]; then
   grep -q 'android.permission.POST_NOTIFICATIONS: granted=true' runtime-proof/package-after-permission.txt
   grep -Eiq 'Log in|Login|Sign in|Register|Create account|Chhachh' runtime-proof/after-permission.xml
   node chhachh_android_canonical/qa/native-share-smoke.mjs
+  node chhachh_android_canonical/qa/session-persistence-smoke.mjs
 else
   grep -q 'WebView update required' runtime-proof/window.xml
 fi
