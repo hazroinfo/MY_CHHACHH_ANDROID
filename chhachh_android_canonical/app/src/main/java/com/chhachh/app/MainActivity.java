@@ -1249,7 +1249,12 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         releaseForeground = false;
         releaseHandler.removeCallbacks(releaseTimer);
-        if (web != null) web.onPause();
+        if (web != null) {
+            web.onPause();
+            // Persist server-issued cookies before the activity leaves the foreground.
+            // Never copy authentication tokens into JavaScript or extend server expiry.
+            CookieManager.getInstance().flush();
+        }
         super.onPause();
     }
     @Override protected void onResume() {
